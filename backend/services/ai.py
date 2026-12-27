@@ -1,0 +1,331 @@
+"""自定义 OpenAI 兼容 AI 接口的配置、连接测试与流式调用。"""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+from typing import Any, AsyncIterator
+
+import httpx
+
+from ..config import DEFAULT_AI_SETTINGS
+from ..store import Store
+
+
+class AIClientError(RuntimeError):
+    pass
+
+
+def mask_key(key: str) -> str:
+    if not key:
+        return ""
+    if len(key) <= 8:
+        return "•" * len(key)
+    return key[:3] + "•" * 6 + key[-4:]
+
+
+def load_ai_settings(store: Store) -> dict[str, Any]:
+    saved = store.setting_get("ai", {}) or {}
+    merged = dict(DEFAULT_AI_SETTINGS)
+    if isinstance(saved, dict):
+        for k in merged:
+            if k in saved and saved[k] is not None:
+                merged[k] = saved[k]
+    return merged
+
+
+def public_ai_settings(settings: dict[str, Any]) -> dict[str, Any]:
+    effective, _warning = resolve_mode(settings)
+    return {
+        "mode": settings.get("mode") or "auto",
+        "base_url": settings.get("base_url") or "",
+        "model": settings.get("model") or "",
+        "temperature": float(settings.get("temperature") or 0),
+        "max_tokens": int(settings.get("max_tokens") or 1400),
+        "has_api_key": bool(settings.get("api_key")),
+        "api_key_masked": mask_key(settings.get("api_key") or ""),
+        "effective_mode": effective,
+    }
+
+
+def save_ai_settings(store: Store, payload: dict[str, Any]) -> dict[str, Any]:
+    cur = load_ai_settings(store)
+    mode = payload.get("mode", cur["mode"])
+    if mode not in ("auto", "api", "local"):
+        raise ValueError("mode 只能为 auto / api / local")
+    base_url = str(payload.get("base_url", cur.get("base_url") or "")).strip()
+    model = str(payload.get("model", cur.get("model") or "")).strip()
+    if mode != "local":
+        if not model:
+            raise ValueError("模型名称不能为空")
+        if base_url and not re.match(r"^https?://", base_url, re.I):
+            raise ValueError("接口地址必须以 http:// 或 https:// 开头")
+        if base_url and len(base_url) > 500:
+            raise ValueError("接口地址过长")
+    if payload.get("clear_api_key"):
+        cur["api_key"] = ""
+    if "api_key" in payload and payload.get("api_key"):
+        new_key = str(payload["api_key"]).strip()
+        if len(new_key) > 500:
+            raise ValueError("API Key 过长")
+        cur["api_key"] = new_key
+    try:
+        temp = float(payload.get("temperature", cur.get("temperature", 0.35)))
+    except (TypeError, ValueError):
+        raise ValueError("temperature 必须为数字") from None
+    try:
+        max_tokens = int(payload.get("max_tokens", cur.get("max_tokens", 1400)))
+    except (TypeError, ValueError):
+        raise ValueError("max_tokens 必须为整数") from None
+    cur.update(
+        {
+            "mode": mode,
+            "base_url": base_url or cur.get("base_url") or DEFAULT_AI_SETTINGS["base_url"],
+            "model": model or cur.get("model") or "",
+            "temperature": max(0.0, min(1.5, temp)),
+            "max_tokens": max(128, min(8000, max_tokens)),
+        }
+    )
+    store.setting_set("ai", cur)
+    return public_ai_settings(cur)
+
+
+def normalize_chat_url(base_url: str) -> str:
+    b = (base_url or DEFAULT_AI_SETTINGS["base_url"]).strip().rstrip("/")
+    if b.endswith("/chat/completions"):
+        return b
+    if re.search(r"/v\d+(?:beta)?$", b, re.I) or b.endswith("/compatible-mode/v1"):
+        return b + "/chat/completions"
+    if "/v1" in b or "/api/v1" in b or "/openai" in b:
+        return b + "/chat/completions"
+    return b + "/v1/chat/completions"
+
+
+def resolve_mode(settings: dict[str, Any]) -> tuple[str, str]:
+    """返回 (mode, warning)。mode: api | local。"""
+    mode = settings.get("mode") or "auto"
+    has_key = bool(settings.get("api_key"))
+    base = str(settings.get("base_url") or "").lower()
+    local_endpoint = base.startswith("http://127.0.0.1") or base.startswith("http://localhost") or base.startswith("http://[::1]")
+    if mode == "local":
+        return "local", ""
+    if mode == "api":
+        if not has_key and not local_endpoint:
+            return "local", "当前为自定义 API 模式，但尚未配置 API Key；已自动使用本地分析引擎。"
+        return "api", ""
+    # 自动：远程接口需要 Key；本机 Ollama 等本地端点无需 Key
+    if has_key or local_endpoint:
+        return "api", ""
+    return "local", ""
+
+
+def _headers(settings: dict[str, Any]) -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {settings.get('api_key') or ''}",
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream, application/json",
+        "User-Agent": "MarketTerminal/2.0 (OpenAI-compatible client)",
+    }
+
+
+def _friendly_http_error(status: int, body: str) -> str:
+    detail = ""
+    try:
+        j = json.loads(body)
+        err = j.get("error") if isinstance(j, dict) else None
+        if isinstance(err, dict):
+            detail = str(err.get("message") or err.get("code") or "")
+        elif err:
+            detail = str(err)
+        elif isinstance(j, dict):
+            detail = str(j.get("message") or j.get("msg") or "")
+    except ValueError:
+        detail = re.sub(r"\s+", " ", body)[:180]
+    detail = detail[:240]
+    if status == 401:
+        return "API Key 无效、已过期或没有该模型权限（401）" + (f"：{detail}" if detail else "")
+    if status == 403:
+        return "AI 服务拒绝访问（403），请检查账户权限或余额" + (f"：{detail}" if detail else "")
+    if status == 404:
+        return "接口地址或模型名称不正确（404），请检查 Base URL 与模型名" + (f"：{detail}" if detail else "")
+    if status == 429:
+        return "AI 请求过于频繁或额度不足（429），请稍后重试" + (f"：{detail}" if detail else "")
+    if status == 400:
+        return "AI 服务拒绝了请求（400），请检查模型名与参数" + (f"：{detail}" if detail else "")
+    if status >= 500:
+        return f"AI 服务暂时不可用（{status}）" + (f"：{detail}" if detail else "")
+    return f"AI 服务返回错误（{status}）" + (f"：{detail}" if detail else "")
+
+
+def _payload(settings: dict[str, Any], messages: list[dict[str, str]], *, stream: bool, max_tokens: int | None) -> dict[str, Any]:
+    return {
+        "model": settings.get("model"),
+        "messages": messages,
+        "temperature": float(settings.get("temperature") or 0.35),
+        "max_tokens": int(max_tokens or settings.get("max_tokens") or 1400),
+        "stream": stream,
+    }
+
+
+def _extract_nonstream_content(obj: Any) -> str:
+    try:
+        choices = obj.get("choices") or []
+        if not choices:
+            return ""
+        msg = choices[0].get("message") or {}
+        content = msg.get("content")
+        if isinstance(content, list):
+            return "".join(
+                (p.get("text") or "") if isinstance(p, dict) else str(p) for p in content
+            )
+        return str(content or "")
+    except (AttributeError, TypeError):
+        return ""
+
+
+async def complete_chat(settings: dict[str, Any], messages: list[dict[str, str]], *, max_tokens: int | None = None) -> str:
+    url = normalize_chat_url(settings.get("base_url") or "")
+    timeout = httpx.Timeout(90.0, connect=12.0)
+    client = httpx.AsyncClient(timeout=timeout, follow_redirects=True)
+    try:
+        resp = await client.post(url, headers=_headers(settings), json=_payload(settings, messages, stream=False, max_tokens=max_tokens))
+        if resp.status_code >= 400:
+            raise AIClientError(_friendly_http_error(resp.status_code, resp.text))
+        try:
+            obj = resp.json()
+        except ValueError:
+            raise AIClientError("AI 服务返回了非 JSON 响应，请确认接口地址兼容 OpenAI Chat Completions") from None
+        if isinstance(obj, dict) and obj.get("error"):
+            err = obj["error"]
+            raise AIClientError(str(err.get("message") if isinstance(err, dict) else err)[:300])
+        content = _extract_nonstream_content(obj)
+        if not content.strip():
+            raise AIClientError("模型返回了空内容，请检查模型名或服务兼容性")
+        return content
+    except httpx.TimeoutException:
+        raise AIClientError("AI 接口响应超时（90 秒），请检查网络或稍后重试") from None
+    except httpx.TransportError as exc:
+        raise AIClientError(f"无法连接 AI 接口：{type(exc).__name__}，请检查 Base URL 与网络") from None
+    finally:
+        await client.aclose()
+
+
+async def stream_api_chat(
+    settings: dict[str, Any], messages: list[dict[str, str]], *, max_tokens: int | None = None
+) -> AsyncIterator[str]:
+    url = normalize_chat_url(settings.get("base_url") or "")
+    timeout = httpx.Timeout(120.0, connect=12.0)
+    client = httpx.AsyncClient(timeout=timeout, follow_redirects=True)
+    try:
+        async with client.stream(
+            "POST", url, headers=_headers(settings),
+            json=_payload(settings, messages, stream=True, max_tokens=max_tokens),
+        ) as resp:
+            if resp.status_code >= 400:
+                body = (await resp.aread()).decode("utf-8", "replace")
+                raise AIClientError(_friendly_http_error(resp.status_code, body))
+            ctype = (resp.headers.get("content-type") or "").lower()
+            if "text/event-stream" not in ctype:
+                body = (await resp.aread()).decode("utf-8", "replace")
+                try:
+                    obj = json.loads(body)
+                except ValueError:
+                    raise AIClientError("AI 服务返回了无法解析的响应") from None
+                if isinstance(obj, dict) and obj.get("error"):
+                    err = obj["error"]
+                    raise AIClientError(str(err.get("message") if isinstance(err, dict) else err)[:300])
+                content = _extract_nonstream_content(obj)
+                if content:
+                    yield content
+                return
+            finished = False
+            async for raw_line in resp.aiter_lines():
+                line = raw_line.strip()
+                if not line or line.startswith(":"):
+                    continue
+                if line.startswith("event:"):
+                    continue
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    finished = True
+                    break
+                try:
+                    obj = json.loads(data)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                if obj.get("error"):
+                    err = obj["error"]
+                    raise AIClientError(str(err.get("message") if isinstance(err, dict) else err)[:300])
+                choices = obj.get("choices") or []
+                if not choices:
+                    continue
+                ch = choices[0]
+                delta = ch.get("delta") or {}
+                content = delta.get("content")
+                if content is None and ch.get("message"):
+                    content = (ch["message"] or {}).get("content")
+                if isinstance(content, list):
+                    content = "".join(
+                        (part.get("text") or "") if isinstance(part, dict) else str(part) for part in content
+                    )
+                if content:
+                    yield str(content)
+            _ = finished
+    except httpx.TimeoutException:
+        raise AIClientError("AI 流式响应超时，请检查网络或稍后重试") from None
+    except httpx.TransportError as exc:
+        raise AIClientError(f"无法连接 AI 接口：{type(exc).__name__}") from None
+    finally:
+        await client.aclose()
+
+
+def _merge_draft(store: Store, draft: dict[str, Any] | None) -> dict[str, Any]:
+    saved = load_ai_settings(store)
+    if not draft:
+        return saved
+    cur = dict(saved)
+    for key in ("mode", "base_url", "model", "temperature", "max_tokens"):
+        if key in draft and draft[key] not in (None, ""):
+            cur[key] = draft[key]
+    if draft.get("api_key"):
+        cur["api_key"] = str(draft["api_key"]).strip()
+    return cur
+
+
+async def test_ai_connection(store: Store, draft: dict[str, Any] | None = None) -> dict[str, Any]:
+    settings = _merge_draft(store, draft)
+    mode, _ = resolve_mode(settings)
+    if mode == "local":
+        return {
+            "ok": True, "mode": "local", "latency_ms": 0, "model": "本地分析引擎",
+            "message": "本地规则分析引擎可用；无需联网密钥。配置 API Key 并切换模式后可使用自定义大模型。",
+        }
+    if not settings.get("api_key"):
+        return {"ok": False, "mode": "api", "latency_ms": 0, "model": settings.get("model") or "",
+                "message": "请先填写 API Key 再测试连接。"}
+    if not settings.get("base_url") or not settings.get("model"):
+        return {"ok": False, "mode": "api", "latency_ms": 0, "model": settings.get("model") or "",
+                "message": "请填写 Base URL 与模型名称。"}
+    t0 = time.perf_counter()
+    try:
+        sample = await complete_chat(
+            settings,
+            [
+                {"role": "system", "content": "你是连接测试助手，只回复一个词：OK。"},
+                {"role": "user", "content": "连接测试"},
+            ],
+            max_tokens=32,
+        )
+        latency = int((time.perf_counter() - t0) * 1000)
+        return {
+            "ok": True, "mode": "api", "latency_ms": latency, "model": settings.get("model"),
+            "message": f"连接成功，模型已响应（{latency} ms）。", "sample": sample.strip()[:80],
+        }
+    except AIClientError as exc:
+        return {"ok": False, "mode": "api", "latency_ms": int((time.perf_counter() - t0) * 1000),
+                "model": settings.get("model") or "", "message": str(exc)}
