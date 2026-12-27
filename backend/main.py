@@ -35,6 +35,7 @@ from .providers.http import close_client
 from .security import get_api_token, install_local_security
 from .services.ai import (
     load_ai_settings,
+    migrate_ai_key_store,
     public_ai_settings,
     save_ai_settings,
     same_chat_endpoint,
@@ -120,6 +121,10 @@ async def lifespan(app: FastAPI):
     get_api_token()
     ensure_dirs()
     store = Store(DB_PATH)
+    try:
+        migrate_ai_key_store(store)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("API Key 加密存储迁移失败：%s", type(exc).__name__)
     cache = CacheManager(store)
     market = MarketService(store, cache)
     news = NewsService(store, cache, market)

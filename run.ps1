@@ -23,7 +23,7 @@ if (-not (Test-Path -LiteralPath $python)) {
 }
 
 Write-Host '[行情研判终端] 检查运行依赖（首次安装可能需要数分钟）…' -ForegroundColor DarkGray
-& $python -m pip install --disable-pip-version-check --quiet -r requirements.txt
+& $python -m pip install --disable-pip-version-check --quiet -r requirements.lock
 if ($LASTEXITCODE -ne 0) {
     Write-Host '[行情研判终端] 依赖安装失败，请检查网络或 pip 配置。' -ForegroundColor Red
     exit $LASTEXITCODE

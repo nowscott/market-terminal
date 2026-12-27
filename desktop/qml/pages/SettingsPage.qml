@@ -374,7 +374,7 @@ Item {
                         }
                         Text {
                             width: parent.width
-                            text: "支持任意 OpenAI Chat Completions 兼容接口（DeepSeek / OpenAI / Moonshot / 硅基流动 / 通义 / Ollama 等）。API Key 仅保存在本机 SQLite，由桌面端直连所配置的接口；本应用没有云端中转服务器。"
+                            text: "支持任意 OpenAI Chat Completions 兼容接口（DeepSeek / OpenAI / Moonshot / 硅基流动 / 通义 / Ollama 等）。API Key 在 Windows 下使用当前用户 DPAPI 加密后保存于本机 SQLite，由桌面端直连所配置的接口；本应用没有云端中转服务器。"
                             color: T.colors.muted; font.family: T.fonts.ui; font.pixelSize: 10
                             wrapMode: Text.WrapAnywhere; lineHeight: 1.5
                         }

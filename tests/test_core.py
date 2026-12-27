@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -32,6 +33,11 @@ from backend.services.news import (
     sentiment_analyze,
 )
 from backend.store import Store
+
+
+def test_run_ps1_keeps_utf8_bom_for_windows_powershell() -> None:
+    root = Path(__file__).resolve().parents[1]
+    assert (root / "run.ps1").read_bytes().startswith(b"\xef\xbb\xbf")
 
 
 def test_sma_and_ema() -> None:

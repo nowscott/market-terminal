@@ -12,6 +12,7 @@ import pytest
 from backend.services.ai import (
     AIClientError,
     complete_chat,
+    load_ai_settings,
     save_ai_settings,
     stream_api_chat,
     test_ai_connection as ai_test_connection,
@@ -157,6 +158,60 @@ def test_remote_plain_http_ai_endpoint_is_rejected_before_request() -> None:
     assert "HTTPS" in str(ei.value)
 
 
+@contextmanager
+def mock_redirect() -> Iterator[tuple[str, dict[str, int]]]:
+    hits = {"target": 0}
+    class TargetHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A003
+            return
+        def do_POST(self) -> None:  # noqa: N802
+            hits["target"] += 1
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"choices": []}')
+    target_server = ThreadingHTTPServer(("127.0.0.1", 0), TargetHandler)
+    target_port = target_server.server_address[1]
+    target_thread = threading.Thread(target=target_server.serve_forever, daemon=True)
+    target_thread.start()
+    class RedirectHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A003
+            return
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or 0)
+            self.rfile.read(length)
+            self.send_response(307)
+            self.send_header("Location", f"http://127.0.0.1:{target_port}/v1/chat/completions")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+    redirect_server = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+    redirect_port = redirect_server.server_address[1]
+    redirect_thread = threading.Thread(target=redirect_server.serve_forever, daemon=True)
+    redirect_thread.start()
+    try:
+        yield f"http://127.0.0.1:{redirect_port}/v1", hits
+    finally:
+        redirect_server.shutdown()
+        redirect_server.server_close()
+        redirect_thread.join(timeout=2.0)
+        target_server.shutdown()
+        target_server.server_close()
+        target_thread.join(timeout=2.0)
+
+
+def test_ai_redirects_are_not_followed() -> None:
+    with mock_redirect() as (v1, hits):
+        with pytest.raises(AIClientError) as ei:
+            asyncio.run(complete_chat(_settings(v1), [{"role": "user", "content": "hi"}]))
+        assert "重定向" in str(ei.value)
+        async def consume() -> list[str]:
+            return [x async for x in stream_api_chat(_settings(v1), [{"role": "user", "content": "hi"}])]
+        with pytest.raises(AIClientError) as si:
+            asyncio.run(consume())
+        assert "重定向" in str(si.value)
+        assert hits["target"] == 0
+
+
 def test_test_connection_uses_saved_settings(tmp_path) -> None:
     store = Store(tmp_path / "ai.db")
     try:
@@ -172,7 +227,7 @@ def test_test_connection_uses_saved_settings(tmp_path) -> None:
             # draft 里的 Key 可覆盖已保存 Key，且不改动数据库
             bad = asyncio.run(ai_test_connection(store, {"api_key": "sk-bad"}))
             assert bad["ok"] is False and "401" in bad["message"]
-            assert "sk-bad" not in store.setting_get("ai")["api_key"]
+            assert load_ai_settings(store)["api_key"] == "sk-test-123"
             # 本地模式无需网络
             local = asyncio.run(ai_test_connection(store, {"mode": "local"}))
             assert local["ok"] is True and local["mode"] == "local"
@@ -194,7 +249,7 @@ def test_connection_draft_url_change_cannot_reuse_saved_key(tmp_path) -> None:
             assert "API Key" in blocked["message"]
             assert other_state.requests == []
             assert saved_state.requests == []
-            assert store.setting_get("ai")["api_key"] == "sk-test-123"
+            assert load_ai_settings(store)["api_key"] == "sk-test-123"
             assert store.setting_get("ai")["base_url"] == saved_v1
             # 显式提供草稿 Key 时，才允许测试新的服务地址
             allowed = asyncio.run(

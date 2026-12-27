@@ -78,14 +78,13 @@
 在项目目录双击 `run.bat`，或在 PowerShell 执行：
 
 ```powershell
-cd E:\deepseek\market-terminal
 powershell -NoProfile -ExecutionPolicy Bypass -File .\run.ps1
 ```
 
 脚本会：
 
 1. 若没有 `.venv`，用系统 `python` 创建隔离环境；
-2. 安装 `requirements.txt` 中的依赖（首次可能需要几分钟）；
+2. 安装 `requirements.lock` 中的锁定依赖（首次可能需要几分钟；`requirements.txt` 为宽松约束，更新依赖后需重新生成锁定文件）；
 3. 由 `launcher.py` 在后台启动本地 FastAPI 服务 `http://127.0.0.1:8765`，等待健康检查通过；
 4. 打开桌面窗口；关闭窗口后，启动器自动停止由它拉起的后端（如果检测到已运行的后端则复用，不关闭）。
 
@@ -103,10 +102,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\run.ps1
 
 ### 方式 B：开发者运行
 
+在项目根目录执行：
+
 ```powershell
-cd E:\deepseek\market-terminal
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install -r requirements.lock
 
 # 推荐：启动器自动生成并共享本次本地 API 令牌，同时管理后端与桌面
 .\.venv\Scripts\python.exe launcher.py
@@ -186,7 +186,7 @@ $env:MARKET_TERMINAL_API_TOKEN = '<至少 32 位的随机令牌>'
 - **Base URL / 模型名称 / API Key**：
   - 支持 `https://host/v1`、`https://host`（自动补 `/v1/chat/completions`）或直接填写完整 `/chat/completions` 端点；
   - API Key 输入框留空保存不会覆盖已保存密钥；**但更换 Base URL（到另一个 Chat Completions 地址）会清除旧 Key，必须重新输入**。
-  - API Key 只显示打码结果；可一键清除已保存 Key；
+  - API Key 只显示打码结果；可一键清除已保存 Key。Windows 下保存时使用当前用户 DPAPI 加密后写入本机 SQLite，旧版本明文值会在后端首次启动时迁移为密文；
   - 本机 Ollama 端点（`http://127.0.0.1:*` / `http://localhost:*`）允许不填 Key；
   - 测试连接会用当前表单（含尚未保存的 Key）发起一条极短的真实请求并显示延迟或错误；保存后自动刷新「当前引擎」。
 - **数据与刷新**：后台自动刷新间隔（15 / 30 / 60 / 120 分钟），资讯窗口固定近 30 日。刷新快照 TTL：行情 45 秒、行业 120 秒、K 线 10 分钟、市场资讯 10 分钟、标的资讯 30 分钟。
@@ -237,7 +237,7 @@ $env:MARKET_TERMINAL_API_TOKEN = '<至少 32 位的随机令牌>'
 进入「系统设置 → AI 接口配置」：
 
 1. 选择预设，或直接填写 Base URL 与模型名称；
-2. 填入你从模型服务商处获得的 API Key（只保存在本机 SQLite，不写入日志；输入时会短暂保存在本机设置页的 QML 表单属性中，保存后界面不回显明文）；
+2. 填入你从模型服务商处获得的 API Key（Windows 下用当前用户 DPAPI 加密后保存在本机 SQLite，不写入日志；输入时会短暂保存在本机设置页的 QML 表单属性中，保存后界面不回显明文）；
 3. 点击「测试连接」，确认返回成功；
 4. 点击「保存配置」；之后进入 AI 研判，系统会按当前模式发起 **流式 Chat Completions** 请求。
 
@@ -261,6 +261,8 @@ $env:MARKET_TERMINAL_API_TOKEN = '<至少 32 位的随机令牌>'
 - 连接超时 12 秒，流式读取超时 120 秒；测试连接最长等待 90 秒；
 - 远端返回内容会经过 Markdown→Qt RichText 的安全转义渲染，不执行脚本或任意 HTML。
 - 非本机 AI 服务必须使用 `https://`；`http://` 仅允许本机回环端点（如 Ollama 的 `http://127.0.0.1:11434/v1`），防止 API Key 与对话内容明文传输。
+- AI 请求不自动跟随 HTTP 重定向；如服务商返回 3xx，请直接把 Base URL 配置为其最终地址。
+- DPAPI 密文绑定当前 Windows 用户，把数据库复制到其他用户或机器后无法解密，需要重新填写 Key；它不能防御以同一用户身份运行并调用 DPAPI 的恶意程序。
 
 ### 上下文里有什么
 
@@ -344,7 +346,7 @@ market-terminal/
 ├─ docs/screenshots/        真实运行截图
 ├─ launcher.py              一键启动/退出管理
 ├─ run.ps1 / run.bat        Windows 启动脚本（自动建 venv、装依赖）
-├─ requirements.txt
+├─ requirements.txt / requirements.lock   宽松约束 / 经验证的精确依赖锁定
 ├─ README.md
 └─ DISCLAIMER.md
 ```
@@ -375,9 +377,8 @@ market-terminal/
 ### 自动化单元/协议测试
 
 ```powershell
-cd E:\deepseek\market-terminal
 .\.venv\Scripts\python.exe -m pytest -q tests
-# 25 passed
+# 30 passed
 ```
 
 覆盖：
@@ -386,6 +387,7 @@ cd E:\deepseek\market-terminal
 - 情绪词典与主题词、日期解析、去重键；
 - SQLite 自选/会话读写与级联删除、AI 设置保存/打码/留空保留/清除 Key、本机端点免 Key；
 - 本地 API 随机令牌、可信 Host、同源 Origin；更换 Base URL 或连接测试草稿地址变化时不会沿用旧 Key；
+- DPAPI 密文存储与旧明文迁移、无效密文拒绝、AI 请求不跟随重定向；
 - `normalize_chat_url` 各种 Base URL 形式；
 - 本地引擎多类意图与“不构成投资建议 / 不提供买卖指令”约束；
 - 系统提示中安全约束、来源编号与数据标记；
@@ -403,7 +405,7 @@ cd E:\deepseek\market-terminal
 
 - 首个脚本会连接真实后端，等待真实数据后依次截取五个页面、并在 AI 页发送一次本地对话；截图输出到 `tools/out/`（不参与版本管理）。
 - 第二个脚本验证：全局搜索（结果与价格）、行业详情（合成口径/成分股）、标的范围资讯切换、设置连接测试、紧凑窗口布局。
-- 本项目最终验收时：总计 25 项 pytest 通过；全页面与交互脚本退出码 0；QML 日志无错误/无绑定循环；生成截图位于 `docs/screenshots/`。
+- 本项目最终验收时：总计 30 项 pytest 通过；全页面与交互脚本退出码 0；QML 日志无错误/无绑定循环；生成截图位于 `docs/screenshots/`。
 
 ---
 
@@ -416,7 +418,7 @@ cd E:\deepseek\market-terminal
 3. 当东方财富 `push2` 不可用时的备用行业 K 线是 **成分股等权合成代理**（页面与 AI 上下文都有说明）；备用行业分类比东方财富行业粗，搜索常见主题时做了同义词映射（如“半导体”→ 电子信息 / 电子器件）。主源恢复后自动回归官方板块与指数。
 4. 情绪/重要度/主题词均为规则算法结果；新闻聚合搜索可能存在遗漏或偶发误判，原文才是事实依据。
 5. 自定义 AI 的模型能力、响应与可用性取决于使用者选择的服务商；远程 AI 模式下，所注入的公开行情与资讯上下文会发送给该服务商。系统提示与引用机制用于约束回答格式与引用来源。
-6. API Key 以明文保存在本机 `data/market_terminal.db` 的 settings 表中（未接入 Windows 凭据管理器）；请勿在共享电脑上保存生产 Key，必要时使用「清除已保存的 Key」。远程 AI 模式下，请阅读所配置 AI 服务商的隐私政策。
+6. Windows 下 API Key 使用当前用户 DPAPI 加密后保存在本机 `data/market_terminal.db` 的 settings 表中（未接入 Windows 凭据管理器）。密文绑定当前 Windows 用户，复制到其他用户或机器后无法解密；同一用户或其恶意程序仍可调用 DPAPI 解密，请勿在共享电脑上保存生产 Key，必要时使用「清除已保存的 Key」。远程 AI 模式下，请阅读所配置 AI 服务商的隐私政策。
 7. 仅提供单用户本机桌面体验；本地令牌、Host/Origin 校验用于降低其他本机程序与浏览器的未授权访问风险，不替代多用户登录、授权隔离、限流或密钥托管。不要把后端直接暴露到公网；如确实要绑定局域网，请同时配置 `MARKET_TERMINAL_ALLOWED_HOSTS` 和强令牌，并自行承担网络边界风险。
 
 ---

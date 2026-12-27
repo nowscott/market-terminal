@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import logging
 import re
 import time
 from typing import Any, AsyncIterator
@@ -12,7 +13,16 @@ from urllib.parse import urlsplit
 import httpx
 
 from ..config import DEFAULT_AI_SETTINGS
+from ..secret_store import (
+    SecretProtectionError,
+    is_protected_secret,
+    is_secret_protection_available,
+    protect_secret,
+    unprotect_secret,
+)
 from ..store import Store
+
+log = logging.getLogger("market_terminal.ai")
 
 
 class AIClientError(RuntimeError):
@@ -65,7 +75,30 @@ def load_ai_settings(store: Store) -> dict[str, Any]:
         for k in merged:
             if k in saved and saved[k] is not None:
                 merged[k] = saved[k]
+    raw_key = merged.get("api_key") or ""
+    if is_protected_secret(raw_key):
+        try:
+            merged["api_key"] = unprotect_secret(raw_key)
+        except SecretProtectionError:
+            log.warning("已保存的 API Key 无法解密，请在设置中重新填写")
+            merged["api_key"] = ""
     return merged
+
+
+def migrate_ai_key_store(store: Store) -> bool:
+    """把旧版本遗留的明文 Key 原地改为 DPAPI 密文；无 Key 或已加密时不写入。"""
+    saved = store.setting_get("ai", {}) or {}
+    if not isinstance(saved, dict):
+        return False
+    raw_key = saved.get("api_key")
+    if not isinstance(raw_key, str) or not raw_key or is_protected_secret(raw_key):
+        return False
+    if not is_secret_protection_available():
+        return False
+    updated = dict(saved)
+    updated["api_key"] = protect_secret(raw_key)
+    store.setting_set("ai", updated)
+    return True
 
 
 def public_ai_settings(settings: dict[str, Any]) -> dict[str, Any]:
@@ -125,7 +158,10 @@ def save_ai_settings(store: Store, payload: dict[str, Any]) -> dict[str, Any]:
             "max_tokens": max(128, min(8000, max_tokens)),
         }
     )
-    store.setting_set("ai", cur)
+    stored = dict(cur)
+    if stored.get("api_key"):
+        stored["api_key"] = protect_secret(str(stored["api_key"]))
+    store.setting_set("ai", stored)
     return public_ai_settings(cur)
 
 
@@ -236,9 +272,11 @@ async def complete_chat(settings: dict[str, Any], messages: list[dict[str, str]]
     except ValueError as exc:
         raise AIClientError(str(exc)) from None
     timeout = httpx.Timeout(90.0, connect=12.0)
-    client = httpx.AsyncClient(timeout=timeout, follow_redirects=True)
+    client = httpx.AsyncClient(timeout=timeout, follow_redirects=False)
     try:
         resp = await client.post(url, headers=_headers(settings), json=_payload(settings, messages, stream=False, max_tokens=max_tokens))
+        if 300 <= resp.status_code < 400:
+            raise AIClientError("AI 接口返回了重定向，请直接填写最终 Base URL（出于安全考虑不自动跟随）")
         if resp.status_code >= 400:
             raise AIClientError(_friendly_http_error(resp.status_code, resp.text))
         try:
@@ -269,12 +307,14 @@ async def stream_api_chat(
     except ValueError as exc:
         raise AIClientError(str(exc)) from None
     timeout = httpx.Timeout(120.0, connect=12.0)
-    client = httpx.AsyncClient(timeout=timeout, follow_redirects=True)
+    client = httpx.AsyncClient(timeout=timeout, follow_redirects=False)
     try:
         async with client.stream(
             "POST", url, headers=_headers(settings),
             json=_payload(settings, messages, stream=True, max_tokens=max_tokens),
         ) as resp:
+            if 300 <= resp.status_code < 400:
+                raise AIClientError("AI 接口返回了重定向，请直接填写最终 Base URL（出于安全考虑不自动跟随）")
             if resp.status_code >= 400:
                 body = (await resp.aread()).decode("utf-8", "replace")
                 raise AIClientError(_friendly_http_error(resp.status_code, body))
