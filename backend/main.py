@@ -32,10 +32,12 @@ from .config import (
     iso_now,
 )
 from .providers.http import close_client
+from .security import get_api_token, install_local_security
 from .services.ai import (
     load_ai_settings,
     public_ai_settings,
     save_ai_settings,
+    same_chat_endpoint,
     test_ai_connection,
 )
 from .services.analysis import AnalysisService
@@ -115,6 +117,7 @@ async def warmup_loop(ctx: AppCtx) -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    get_api_token()
     ensure_dirs()
     store = Store(DB_PATH)
     cache = CacheManager(store)
@@ -143,6 +146,7 @@ app = FastAPI(
     version=APP_VERSION,
     lifespan=lifespan,
 )
+install_local_security(app)
 
 
 @app.get("/")
@@ -191,11 +195,17 @@ async def settings_get(request: Request) -> dict[str, Any]:
 @app.put("/api/settings/ai")
 async def settings_ai_update(request: Request, payload: dict[str, Any]) -> dict[str, Any]:
     ctx = ctx_of(request)
+    before = load_ai_settings(ctx.store)
     try:
         ai = save_ai_settings(ctx.store, payload or {})
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
-    return {"ok": True, "ai": ai}
+    key_cleared = (
+        bool(before.get("api_key"))
+        and not ai.get("has_api_key")
+        and not same_chat_endpoint(before.get("base_url") or "", ai.get("base_url") or "")
+    )
+    return {"ok": True, "ai": ai, "key_cleared": key_cleared}
 
 
 @app.post("/api/settings/ai/test")
@@ -426,4 +436,9 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
+    try:
+        get_api_token()
+    except RuntimeError as exc:
+        log.error("%s", exc)
+        raise SystemExit(2) from None
     uvicorn.run("backend.main:app", host=BACKEND_HOST, port=BACKEND_PORT, log_level="info", reload=False)

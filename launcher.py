@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import os
+import secrets
 import socket
 import subprocess
 import sys
@@ -14,6 +15,8 @@ import time
 from pathlib import Path
 
 import httpx
+
+from backend.security import API_TOKEN_ENV, API_TOKEN_HEADER, validate_api_token
 
 ROOT = Path(__file__).resolve().parent
 DATA_DIR = ROOT / "data"
@@ -28,9 +31,13 @@ def log_tail(path: Path, lines: int = 18) -> str:
         return ""
 
 
-def our_health(api_base: str) -> dict | None:
+def our_health(api_base: str, api_token: str) -> dict | None:
     try:
-        r = httpx.get(api_base.rstrip("/") + "/api/health", timeout=1.4)
+        r = httpx.get(
+            api_base.rstrip("/") + "/api/health",
+            headers={API_TOKEN_HEADER: api_token},
+            timeout=1.4,
+        )
         if r.status_code == 200:
             data = r.json()
             if data.get("ok") and data.get("app") == "行情研判终端":
@@ -56,16 +63,27 @@ def main(argv: list[str] | None = None) -> int:
         port = int(api_base.rsplit(":", 1)[1].split("/", 1)[0])
     except (IndexError, ValueError):
         port = 8765
+    configured_token = os.environ.get(API_TOKEN_ENV, "")
+    if configured_token.strip():
+        try:
+            api_token = validate_api_token(configured_token)
+        except ValueError as exc:
+            print(f"[行情研判终端] {exc}。请修正环境变量 {API_TOKEN_ENV}，或移除它让启动器生成本次令牌。")
+            return 2
+    else:
+        # 仅保存在进程内存并沿环境变量传给本次后台服务与桌面进程，不落盘、不写日志。
+        api_token = secrets.token_urlsafe(32)
 
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     backend_log = LOG_DIR / "backend.out.log"
     backend_proc: subprocess.Popen | None = None
     log_file = None
 
-    if our_health(api_base) is None:
+    if our_health(api_base, api_token) is None:
         if port_open(host, port):
-            print(f"[行情研判终端] 端口 {port} 已被其他程序占用，而它并不是本应用后端。")
-            print("请关闭占用该端口的程序，或设置环境变量 MARKET_TERMINAL_API_BASE 使用其他端口。")
+            print(f"[行情研判终端] 端口 {port} 已被占用，且当前令牌无法连接到本应用后端。")
+            print(f"可能是其他程序占用了该端口，或已有后端使用了不同的 {API_TOKEN_ENV}。")
+            print("请关闭占用程序，或设置 MARKET_TERMINAL_API_BASE 使用其他端口；若要复用已有后端，请设置相同的令牌。")
             return 1
         print("[行情研判终端] 正在启动本地数据服务…（首次启动会预热行情与近 30 日资讯）")
         env = dict(os.environ)
@@ -73,6 +91,7 @@ def main(argv: list[str] | None = None) -> int:
         env.setdefault("PYTHONUTF8", "1")
         env.setdefault("MARKET_TERMINAL_HOST", host)
         env.setdefault("MARKET_TERMINAL_PORT", str(port))
+        env[API_TOKEN_ENV] = api_token
         log_file = open(backend_log, "ab", buffering=0)
         backend_proc = subprocess.Popen(
             [sys.executable, "-m", "backend.main"],
@@ -84,7 +103,7 @@ def main(argv: list[str] | None = None) -> int:
         while time.time() < deadline:
             if backend_proc.poll() is not None:
                 break
-            if our_health(api_base) is not None:
+            if our_health(api_base, api_token) is not None:
                 ready = True
                 break
             time.sleep(0.35)
@@ -101,7 +120,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         print("[行情研判终端] 正在打开桌面窗口…")
         cmd = [sys.executable, "-m", "desktop.main", *argv]
-        desktop = subprocess.Popen(cmd, cwd=str(ROOT), stdin=None)
+        desktop_env = dict(os.environ)
+        desktop_env[API_TOKEN_ENV] = api_token
+        desktop = subprocess.Popen(cmd, cwd=str(ROOT), env=desktop_env, stdin=None)
         code = desktop.wait()
     except KeyboardInterrupt:
         print("\n[行情研判终端] 收到中断，正在退出…")

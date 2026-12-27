@@ -80,7 +80,7 @@ Item {
         return p
     }
     function modeHint() {
-        if (page.formMode === "api") return "强制使用自定义 OpenAI 兼容接口；远程地址必须填写 API Key，本机 Ollama 端点可免 Key。"
+        if (page.formMode === "api") return "强制使用自定义 OpenAI 兼容接口；远程地址必须使用 HTTPS 并填写 API Key，本机 Ollama 回环端点可免 Key。"
         if (page.formMode === "local") return "完全离线：不调用外部大模型，基于已抓取的数据进行规则化分析，仍然可进行行情与资讯问答。"
         return "自动选择：已有可用 API Key（或本机端点）时调用自定义 AI，否则使用本地规则分析引擎。"
     }
@@ -249,7 +249,7 @@ Item {
                             TextField {
                                 id: keyField
                                 width: parent.width - 46; height: 40
-                                placeholderText: page.ai.has_api_key ? "留空保持不变；输入新 Key 可覆盖已保存值" : "sk-…（仅保存在本机）"
+                                placeholderText: page.ai.has_api_key ? "留空保留当前 Key；更换 Base URL 后需重新输入" : "sk-…（仅保存在本机）"
                                 echoMode: page.formShowKey ? TextInput.Normal : TextInput.Password
                                 color: T.colors.text; placeholderTextColor: T.colors.muted
                                 font.family: T.fonts.num; font.pixelSize: 12

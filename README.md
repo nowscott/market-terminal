@@ -37,7 +37,7 @@
   - 真正流式输出、多轮会话、历史会话持久化、引用来源展开、上下文自动注入（行情、指标、资讯/公告/研报）；
   - 自定义 AI 调用失败时自动回退到本地引擎，并明确提示用户，不会静默失败；
   - 对外部新闻/研报正文中的任何“指令”做明确隔离提示，降低提示注入风险。
-- **完全本地化运行**：后端只绑定 `127.0.0.1`；设置、自选、会话、缓存存于本机 SQLite。API Key 只保存在本机数据库中，由后端直连你配置的 AI 接口，不经过任何中转服务器（本项目没有云端服务器）。
+- **完全本地化运行**：后端默认只绑定 `127.0.0.1`，`/api/*` 由本次启动的随机令牌保护；设置、自选、会话、缓存存于本机 SQLite。API Key 只保存在本机数据库中，由后端直连你配置的 AI 接口，不经过任何中转服务器（本项目没有云端服务器）。
 - **自动刷新**：后端启动时预热总览、默认标的与市场情报；之后按设置间隔自动刷新缓存。股票快照、行业板块、K 线、资讯分别有独立的缓存 TTL；手动刷新按钮立即刷新。
 - **稳健的数据源降级**：主源（东方财富 push2）不可用时，自动切换腾讯行情 / 新浪行业，并用 `Circuit Breaker` 在 180 秒内避免反复等待故障接口。备用源口径会在界面上明确标注，不会把合成走势伪装成官方指数，也不会把旧缓存伪装成实时数据。
 
@@ -98,13 +98,25 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\run.ps1
 | `MARKET_TERMINAL_API_BASE` | `http://127.0.0.1:8765` | 桌面端连接的后端地址；如果改端口，启动器会按该地址启动后端。 |
 | `MARKET_TERMINAL_DATA_DIR` | `<项目>/data` | SQLite 数据目录。 |
 | `MARKET_TERMINAL_HOST` / `MARKET_TERMINAL_PORT` | `127.0.0.1` / `8765` | 后端监听地址。 |
+| `MARKET_TERMINAL_API_TOKEN` | 由启动器自动生成 | 本地 API 访问令牌，至少 32 位；手工分步启动时需为后端和桌面端设置同一个值。 |
+| `MARKET_TERMINAL_ALLOWED_HOSTS` | `127.0.0.1`、`localhost`、`[::1]`（及显式配置的非通配监听主机） | 额外允许的 Host 名，逗号分隔，不支持通配符。仅在确有需要时添加。 |
 
-### 方式 B：开发者分步运行
+### 方式 B：开发者运行
 
 ```powershell
 cd E:\deepseek\market-terminal
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+
+# 推荐：启动器自动生成并共享本次本地 API 令牌，同时管理后端与桌面
+.\.venv\Scripts\python.exe launcher.py
+```
+
+后端不配置令牌时会拒绝启动。若需要分步调试，在后端和桌面两个终端中分别设置相同的 `MARKET_TERMINAL_API_TOKEN`（至少 32 位随机值）后，再分别运行：
+
+```powershell
+# 两个终端都先设置（令牌需相同，且不要提交到仓库）
+$env:MARKET_TERMINAL_API_TOKEN = '<至少 32 位的随机令牌>'
 
 # 终端 1：后端（API 文档：http://127.0.0.1:8765/docs）
 .\.venv\Scripts\python.exe -m backend.main
@@ -113,11 +125,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m desktop.main
 ```
 
-也可以只用 `launcher.py` 一条命令同时管理前后端：
-
-```powershell
-.\.venv\Scripts\python.exe launcher.py
-```
+`launcher.py` 生成的令牌仅在进程内存中，经环境变量传给本次启动的后端和桌面端，不落盘、不写日志；关闭桌面后由启动器拉起的后端会退出，下一次启动会换用新令牌。
 
 重置所有缓存、会话和设置：关闭应用后删除 `data/` 目录即可（下次启动重建）。
 
@@ -177,7 +185,8 @@ python -m venv .venv
 - **快速预设**：DeepSeek、OpenAI、硅基流动、Moonshot、阿里云百炼、本地 Ollama；选中后自动填入 Base URL 与模型名，仍可手动修改。
 - **Base URL / 模型名称 / API Key**：
   - 支持 `https://host/v1`、`https://host`（自动补 `/v1/chat/completions`）或直接填写完整 `/chat/completions` 端点；
-  - API Key 输入框留空保存不会覆盖已保存密钥；界面只显示打码结果；可一键清除已保存 Key；
+  - API Key 输入框留空保存不会覆盖已保存密钥；**但更换 Base URL（到另一个 Chat Completions 地址）会清除旧 Key，必须重新输入**。
+  - API Key 只显示打码结果；可一键清除已保存 Key；
   - 本机 Ollama 端点（`http://127.0.0.1:*` / `http://localhost:*`）允许不填 Key；
   - 测试连接会用当前表单（含尚未保存的 Key）发起一条极短的真实请求并显示延迟或错误；保存后自动刷新「当前引擎」。
 - **数据与刷新**：后台自动刷新间隔（15 / 30 / 60 / 120 分钟），资讯窗口固定近 30 日。刷新快照 TTL：行情 45 秒、行业 120 秒、K 线 10 分钟、市场资讯 10 分钟、标的资讯 30 分钟。
@@ -228,7 +237,7 @@ python -m venv .venv
 进入「系统设置 → AI 接口配置」：
 
 1. 选择预设，或直接填写 Base URL 与模型名称；
-2. 填入你从模型服务商处获得的 API Key（只保存在本机 SQLite，不写入任何日志或前端属性）；
+2. 填入你从模型服务商处获得的 API Key（只保存在本机 SQLite，不写入日志；输入时会短暂保存在本机设置页的 QML 表单属性中，保存后界面不回显明文）；
 3. 点击「测试连接」，确认返回成功；
 4. 点击「保存配置」；之后进入 AI 研判，系统会按当前模式发起 **流式 Chat Completions** 请求。
 
@@ -251,6 +260,7 @@ python -m venv .venv
 - 错误信息会翻译成可读提示（401 Key 无效、404 路径/模型错误、429 限流、5xx 服务不可用等）；
 - 连接超时 12 秒，流式读取超时 120 秒；测试连接最长等待 90 秒；
 - 远端返回内容会经过 Markdown→Qt RichText 的安全转义渲染，不执行脚本或任意 HTML。
+- 非本机 AI 服务必须使用 `https://`；`http://` 仅允许本机回环端点（如 Ollama 的 `http://127.0.0.1:11434/v1`），防止 API Key 与对话内容明文传输。
 
 ### 上下文里有什么
 
@@ -356,7 +366,7 @@ market-terminal/
 | GET / POST / DELETE | `/api/conversations`、`/api/conversations/{id}` | 会话历史 |
 | POST | `/api/chat/stream` | SSE 流式对话（本地或自定义 AI，自动回退） |
 
-所有接口均为本机使用设计；服务绑定 `127.0.0.1`，不含多租户认证、云端同步等能力。
+所有接口均为单用户本机使用设计，不含多租户、云端同步等能力。`launcher.py`、`run.ps1` 和 `run.bat` 每次启动会生成随机令牌，经环境变量同时传给后端和桌面端；所有 `/api/*` 请求必须携带请求头 `X-Market-Terminal-Token`。后端还会校验 Host 并拒绝跨源 `Origin`：默认只接受回环 Host，确需其他访问地址时应通过 `MARKET_TERMINAL_ALLOWED_HOSTS` 显式列出，不能使用通配符。API 文档页可查看接口清单，但调用接口同样需要令牌。
 
 ---
 
@@ -367,7 +377,7 @@ market-terminal/
 ```powershell
 cd E:\deepseek\market-terminal
 .\.venv\Scripts\python.exe -m pytest -q tests
-# 17 passed
+# 25 passed
 ```
 
 覆盖：
@@ -375,6 +385,7 @@ cd E:\deepseek\market-terminal
 - 指标定义（SMA/EMA/RSI 边界/MACD 柱公式/波动与回撤）；
 - 情绪词典与主题词、日期解析、去重键；
 - SQLite 自选/会话读写与级联删除、AI 设置保存/打码/留空保留/清除 Key、本机端点免 Key；
+- 本地 API 随机令牌、可信 Host、同源 Origin；更换 Base URL 或连接测试草稿地址变化时不会沿用旧 Key；
 - `normalize_chat_url` 各种 Base URL 形式；
 - 本地引擎多类意图与“不构成投资建议 / 不提供买卖指令”约束；
 - 系统提示中安全约束、来源编号与数据标记；
@@ -383,7 +394,7 @@ cd E:\deepseek\market-terminal
 
 ### 界面冒烟 / 真实数据验收
 
-先让后端运行（或用 `launcher.py` 开启），再执行：
+先让后端运行，再执行下列验收脚本。脚本会从环境变量 `MARKET_TERMINAL_API_TOKEN` 读取令牌；后端与脚本必须使用同一个令牌（由 `run.ps1` 启动器的独立进程会话生成的令牌不会出现在当前调试终端，必要时请在同一终端设置令牌后启动后端）。以 `http://127.0.0.1:8765` 为例：
 
 ```powershell
 .\.venv\Scripts\python.exe tools\ui_smoke.py --pages dashboard market news ai settings --ask "最近一个月的资讯情绪如何？有哪些风险？"
@@ -392,7 +403,7 @@ cd E:\deepseek\market-terminal
 
 - 首个脚本会连接真实后端，等待真实数据后依次截取五个页面、并在 AI 页发送一次本地对话；截图输出到 `tools/out/`（不参与版本管理）。
 - 第二个脚本验证：全局搜索（结果与价格）、行业详情（合成口径/成分股）、标的范围资讯切换、设置连接测试、紧凑窗口布局。
-- 本项目最终验收时：总计 17 项 pytest 通过；全页面与交互脚本退出码 0；QML 日志无错误/无绑定循环；生成截图位于 `docs/screenshots/`。
+- 本项目最终验收时：总计 25 项 pytest 通过；全页面与交互脚本退出码 0；QML 日志无错误/无绑定循环；生成截图位于 `docs/screenshots/`。
 
 ---
 
@@ -406,7 +417,7 @@ cd E:\deepseek\market-terminal
 4. 情绪/重要度/主题词均为规则算法结果；新闻聚合搜索可能存在遗漏或偶发误判，原文才是事实依据。
 5. 自定义 AI 的模型能力、响应与可用性取决于使用者选择的服务商；远程 AI 模式下，所注入的公开行情与资讯上下文会发送给该服务商。系统提示与引用机制用于约束回答格式与引用来源。
 6. API Key 以明文保存在本机 `data/market_terminal.db` 的 settings 表中（未接入 Windows 凭据管理器）；请勿在共享电脑上保存生产 Key，必要时使用「清除已保存的 Key」。远程 AI 模式下，请阅读所配置 AI 服务商的隐私政策。
-7. 仅提供单用户本机桌面体验；无登录、无云同步、无多用户隔离。若需对外提供服务，请先加认证、限流与密钥托管，不要把 `127.0.0.1` 服务直接暴露到公网。
+7. 仅提供单用户本机桌面体验；本地令牌、Host/Origin 校验用于降低其他本机程序与浏览器的未授权访问风险，不替代多用户登录、授权隔离、限流或密钥托管。不要把后端直接暴露到公网；如确实要绑定局域网，请同时配置 `MARKET_TERMINAL_ALLOWED_HOSTS` 和强令牌，并自行承担网络边界风险。
 
 ---
 

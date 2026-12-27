@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 import time
 from typing import Any, AsyncIterator
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -15,6 +17,37 @@ from ..store import Store
 
 class AIClientError(RuntimeError):
     pass
+
+
+def is_loopback_ai_endpoint(base_url: str) -> bool:
+    try:
+        host = (urlsplit(base_url).hostname or "").lower()
+    except ValueError:
+        return False
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def validate_ai_base_url(base_url: str) -> None:
+    """远程 AI 接口必须使用 HTTPS；本机回环地址允许 HTTP。"""
+    if not base_url:
+        return
+    try:
+        parsed = urlsplit(base_url)
+        _ = parsed.port
+        hostname = parsed.hostname
+    except ValueError:
+        raise ValueError("接口地址格式无效") from None
+    if parsed.scheme.lower() not in ("http", "https") or not hostname:
+        raise ValueError("接口地址必须包含 http:// 或 https:// 及主机名")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("接口地址不能包含用户名或密码")
+    if parsed.scheme.lower() == "http" and not is_loopback_ai_endpoint(base_url):
+        raise ValueError("非本机 AI 接口必须使用 HTTPS；本机 Ollama 等可使用回环 HTTP 地址")
 
 
 def mask_key(key: str) -> str:
@@ -51,6 +84,7 @@ def public_ai_settings(settings: dict[str, Any]) -> dict[str, Any]:
 
 def save_ai_settings(store: Store, payload: dict[str, Any]) -> dict[str, Any]:
     cur = load_ai_settings(store)
+    previous_base = cur.get("base_url") or DEFAULT_AI_SETTINGS["base_url"]
     mode = payload.get("mode", cur["mode"])
     if mode not in ("auto", "api", "local"):
         raise ValueError("mode 只能为 auto / api / local")
@@ -59,17 +93,21 @@ def save_ai_settings(store: Store, payload: dict[str, Any]) -> dict[str, Any]:
     if mode != "local":
         if not model:
             raise ValueError("模型名称不能为空")
-        if base_url and not re.match(r"^https?://", base_url, re.I):
-            raise ValueError("接口地址必须以 http:// 或 https:// 开头")
         if base_url and len(base_url) > 500:
             raise ValueError("接口地址过长")
+        validate_ai_base_url(base_url)
     if payload.get("clear_api_key"):
         cur["api_key"] = ""
+    new_key = ""
     if "api_key" in payload and payload.get("api_key"):
         new_key = str(payload["api_key"]).strip()
         if len(new_key) > 500:
             raise ValueError("API Key 过长")
+    if new_key:
         cur["api_key"] = new_key
+    elif not same_chat_endpoint(previous_base, base_url or cur.get("base_url") or ""):
+        # 防止旧 Key 被自动带到新的服务地址；更换接口地址必须重新输入 Key。
+        cur["api_key"] = ""
     try:
         temp = float(payload.get("temperature", cur.get("temperature", 0.35)))
     except (TypeError, ValueError):
@@ -100,6 +138,13 @@ def normalize_chat_url(base_url: str) -> str:
     if "/v1" in b or "/api/v1" in b or "/openai" in b:
         return b + "/chat/completions"
     return b + "/v1/chat/completions"
+
+
+def same_chat_endpoint(left: str, right: str) -> bool:
+    """仅在最终 Chat Completions 地址等价时才允许沿用已保存的 Key。"""
+    left_url = normalize_chat_url(left or DEFAULT_AI_SETTINGS["base_url"]).rstrip("/")
+    right_url = normalize_chat_url(right or DEFAULT_AI_SETTINGS["base_url"]).rstrip("/")
+    return left_url == right_url
 
 
 def resolve_mode(settings: dict[str, Any]) -> tuple[str, str]:
@@ -186,6 +231,10 @@ def _extract_nonstream_content(obj: Any) -> str:
 
 async def complete_chat(settings: dict[str, Any], messages: list[dict[str, str]], *, max_tokens: int | None = None) -> str:
     url = normalize_chat_url(settings.get("base_url") or "")
+    try:
+        validate_ai_base_url(str(settings.get("base_url") or DEFAULT_AI_SETTINGS["base_url"]))
+    except ValueError as exc:
+        raise AIClientError(str(exc)) from None
     timeout = httpx.Timeout(90.0, connect=12.0)
     client = httpx.AsyncClient(timeout=timeout, follow_redirects=True)
     try:
@@ -215,6 +264,10 @@ async def stream_api_chat(
     settings: dict[str, Any], messages: list[dict[str, str]], *, max_tokens: int | None = None
 ) -> AsyncIterator[str]:
     url = normalize_chat_url(settings.get("base_url") or "")
+    try:
+        validate_ai_base_url(str(settings.get("base_url") or DEFAULT_AI_SETTINGS["base_url"]))
+    except ValueError as exc:
+        raise AIClientError(str(exc)) from None
     timeout = httpx.Timeout(120.0, connect=12.0)
     client = httpx.AsyncClient(timeout=timeout, follow_redirects=True)
     try:
@@ -289,11 +342,18 @@ def _merge_draft(store: Store, draft: dict[str, Any] | None) -> dict[str, Any]:
     if not draft:
         return saved
     cur = dict(saved)
+    previous_base = saved.get("base_url") or DEFAULT_AI_SETTINGS["base_url"]
     for key in ("mode", "base_url", "model", "temperature", "max_tokens"):
         if key in draft and draft[key] not in (None, ""):
             cur[key] = draft[key]
-    if draft.get("api_key"):
-        cur["api_key"] = str(draft["api_key"]).strip()
+    if draft.get("clear_api_key"):
+        cur["api_key"] = ""
+    draft_key = str(draft.get("api_key") or "").strip()
+    if draft_key:
+        cur["api_key"] = draft_key
+    elif not same_chat_endpoint(previous_base, cur.get("base_url") or ""):
+        # 连接测试同样遵守“换地址不沿用旧 Key”，避免通过草稿地址套取已保存密钥。
+        cur["api_key"] = ""
     return cur
 
 
@@ -305,6 +365,11 @@ async def test_ai_connection(store: Store, draft: dict[str, Any] | None = None) 
             "ok": True, "mode": "local", "latency_ms": 0, "model": "本地分析引擎",
             "message": "本地规则分析引擎可用；无需联网密钥。配置 API Key 并切换模式后可使用自定义大模型。",
         }
+    try:
+        validate_ai_base_url(str(settings.get("base_url") or ""))
+    except ValueError as exc:
+        return {"ok": False, "mode": "api", "latency_ms": 0, "model": settings.get("model") or "",
+                "message": str(exc)}
     if not settings.get("api_key"):
         return {"ok": False, "mode": "api", "latency_ms": 0, "model": settings.get("model") or "",
                 "message": "请先填写 API Key 再测试连接。"}

@@ -146,6 +146,17 @@ def test_custom_ai_errors_are_friendly() -> None:
         assert "404" in str(ei2.value)
 
 
+def test_remote_plain_http_ai_endpoint_is_rejected_before_request() -> None:
+    with pytest.raises(AIClientError) as ei:
+        asyncio.run(
+            complete_chat(
+                _settings("http://api.example.com/v1"),
+                [{"role": "user", "content": "hi"}],
+            )
+        )
+    assert "HTTPS" in str(ei.value)
+
+
 def test_test_connection_uses_saved_settings(tmp_path) -> None:
     store = Store(tmp_path / "ai.db")
     try:
@@ -165,6 +176,33 @@ def test_test_connection_uses_saved_settings(tmp_path) -> None:
             # 本地模式无需网络
             local = asyncio.run(ai_test_connection(store, {"mode": "local"}))
             assert local["ok"] is True and local["mode"] == "local"
+    finally:
+        store.close()
+
+
+def test_connection_draft_url_change_cannot_reuse_saved_key(tmp_path) -> None:
+    store = Store(tmp_path / "ai_draft_url.db")
+    try:
+        with mock_openai() as (saved_v1, _no_v1, saved_state), mock_openai() as (other_v1, _other_no_v1, other_state):
+            save_ai_settings(
+                store,
+                {"mode": "api", "base_url": saved_v1, "model": "mock-model", "api_key": "sk-test-123"},
+            )
+            # 只把测试草稿的 base_url 换掉且不提供新 Key：不能把已保存 Key 发给新地址
+            blocked = asyncio.run(ai_test_connection(store, {"base_url": other_v1}))
+            assert blocked["ok"] is False
+            assert "API Key" in blocked["message"]
+            assert other_state.requests == []
+            assert saved_state.requests == []
+            assert store.setting_get("ai")["api_key"] == "sk-test-123"
+            assert store.setting_get("ai")["base_url"] == saved_v1
+            # 显式提供草稿 Key 时，才允许测试新的服务地址
+            allowed = asyncio.run(
+                ai_test_connection(store, {"base_url": other_v1, "api_key": "sk-test-123"})
+            )
+            assert allowed["ok"] is True
+            assert len(other_state.requests) == 1
+            assert other_state.requests[0]["headers"].get("Authorization") == "Bearer sk-test-123"
     finally:
         store.close()
 

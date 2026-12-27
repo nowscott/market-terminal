@@ -3,6 +3,8 @@ from __future__ import annotations
 import math
 from datetime import datetime, timedelta
 
+import pytest
+
 from backend.config import DEFAULT_AI_SETTINGS, TZ
 from backend.providers.eastmoney import ProviderError
 from backend.services.ai import (
@@ -164,6 +166,43 @@ def test_normalize_chat_url() -> None:
     assert normalize_chat_url("https://x.example/v1/chat/completions") == "https://x.example/v1/chat/completions"
     assert normalize_chat_url("https://dashscope.aliyuncs.com/compatible-mode/v1") == "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
     assert normalize_chat_url("http://127.0.0.1:11434/v1") == "http://127.0.0.1:11434/v1/chat/completions"
+
+
+def test_ai_base_url_change_clears_saved_key(tmp_path) -> None:
+    store = Store(tmp_path / "ai_base_url.db")
+    try:
+        first = save_ai_settings(
+            store,
+            {"mode": "api", "base_url": "https://api.example.com/v1", "model": "demo-model",
+             "api_key": "sk-example-123456"},
+        )
+        assert first["has_api_key"] is True
+        # 仅路径末尾斜杠不同，仍视为同一接口地址，保留 Key
+        same = save_ai_settings(store, {"mode": "api", "base_url": "https://api.example.com/v1/"})
+        assert same["has_api_key"] is True
+        assert load_ai_settings(store)["api_key"] == "sk-example-123456"
+        # 更换 Base URL 且未重新填写 Key：必须清除旧值
+        moved = save_ai_settings(store, {"mode": "api", "base_url": "https://other.example/v1"})
+        assert moved["has_api_key"] is False
+        assert load_ai_settings(store)["api_key"] == ""
+        # 更换地址时同时填写新 Key：使用新值
+        replaced = save_ai_settings(
+            store,
+            {"mode": "api", "base_url": "https://third.example/v1", "api_key": "sk-third-123456"},
+        )
+        assert replaced["has_api_key"] is True
+        assert load_ai_settings(store)["api_key"] == "sk-third-123456"
+        # 远程明文 HTTP 会暴露 Key 与对话，拒绝保存；本机回环 HTTP 可用
+        with pytest.raises(ValueError):
+            save_ai_settings(
+                store,
+                {"mode": "api", "base_url": "http://api.example.com/v1", "model": "demo-model"},
+            )
+        assert save_ai_settings(
+            store, {"mode": "api", "base_url": "http://127.0.0.1:11434/v1", "model": "qwen2.5:7b"}
+        )["effective_mode"] == "api"
+    finally:
+        store.close()
 
 
 def test_news_stats_sum_consistency() -> None:

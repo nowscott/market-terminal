@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import os
 import time
 import uuid
 from datetime import datetime
@@ -19,6 +20,8 @@ from PySide6.QtCore import (
     Property, QObject, QRunnable, Qt, QThreadPool, QUrl, Signal, Slot,
 )
 from PySide6.QtGui import QDesktopServices
+
+from backend.security import API_TOKEN_ENV, API_TOKEN_HEADER
 
 log = logging.getLogger("market_terminal.desktop")
 
@@ -40,11 +43,16 @@ def _friendly(exc: Exception) -> str:
 
 
 class ApiClient:
-    def __init__(self, base_url: str):
+    def __init__(self, base_url: str, token: str | None = None):
         self.base_url = base_url.rstrip("/")
+        raw_token = os.environ.get(API_TOKEN_ENV, "") if token is None else token
+        self._token = str(raw_token or "").strip()
 
     def _url(self, path: str) -> str:
         return self.base_url + path
+
+    def _headers(self) -> dict[str, str]:
+        return {API_TOKEN_HEADER: self._token} if self._token else {}
 
     @staticmethod
     def _error_from_response(resp: httpx.Response) -> ApiError:
@@ -70,7 +78,9 @@ class ApiClient:
     ) -> Any:
         try:
             with httpx.Client(timeout=httpx.Timeout(timeout, connect=8.0)) as client:
-                resp = client.request(method, self._url(path), params=params, json=json_body)
+                resp = client.request(
+                    method, self._url(path), params=params, json=json_body, headers=self._headers()
+                )
                 if resp.status_code >= 400:
                     raise self._error_from_response(resp)
                 return resp.json()
@@ -85,7 +95,9 @@ class ApiClient:
         timeout = httpx.Timeout(connect=10.0, read=200.0, write=30.0, pool=10.0)
         try:
             with httpx.Client(timeout=timeout) as client:
-                with client.stream("POST", self._url("/api/chat/stream"), json=payload) as resp:
+                with client.stream(
+                    "POST", self._url("/api/chat/stream"), json=payload, headers=self._headers()
+                ) as resp:
                     if resp.status_code >= 400:
                         resp.read()
                         raise self._error_from_response(resp)
@@ -1023,7 +1035,10 @@ class Bridge(QObject):
                 s["ai"] = res["ai"]
                 self._settings = s
                 self.settingsChanged.emit()
-            self.toastRequested.emit("AI 接口配置已保存")
+            if isinstance(res, dict) and res.get("key_cleared"):
+                self.toastRequested.emit("接口地址已变更，原 API Key 已清除，请重新填写")
+            else:
+                self.toastRequested.emit("AI 接口配置已保存")
 
         def err(msg: str) -> None:
             self._settings_saving = False
