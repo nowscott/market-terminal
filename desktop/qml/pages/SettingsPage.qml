@@ -80,7 +80,7 @@ Item {
         return p
     }
     function modeHint() {
-        if (page.formMode === "api") return "强制使用自定义 OpenAI 兼容接口；远程地址必须使用 HTTPS 并填写 API Key，本机 Ollama 回环端点可免 Key。"
+        if (page.formMode === "api") return "强制使用自定义 OpenAI 兼容接口；只允许公网 HTTPS 地址或本机 Ollama 回环端点，远程地址需填写 API Key。"
         if (page.formMode === "local") return "完全离线：不调用外部大模型，基于已抓取的数据进行规则化分析，仍然可进行行情与资讯问答。"
         return "自动选择：已有可用 API Key（或本机端点）时调用自定义 AI，否则使用本地规则分析引擎。"
     }

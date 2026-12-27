@@ -261,6 +261,7 @@ $env:MARKET_TERMINAL_API_TOKEN = '<至少 32 位的随机令牌>'
 - 连接超时 12 秒，流式读取超时 120 秒；测试连接最长等待 90 秒；
 - 远端返回内容会经过 Markdown→Qt RichText 的安全转义渲染，不执行脚本或任意 HTML。
 - 非本机 AI 服务必须使用 `https://`；`http://` 仅允许本机回环端点（如 Ollama 的 `http://127.0.0.1:11434/v1`），防止 API Key 与对话内容明文传输。
+- AI 接口只允许公网地址或本机回环地址；保存时拒绝私有/保留 IP，调用前还会解析域名并拒绝解析到私有或保留地址的结果。
 - AI 请求不自动跟随 HTTP 重定向；如服务商返回 3xx，请直接把 Base URL 配置为其最终地址。
 - DPAPI 密文绑定当前 Windows 用户，把数据库复制到其他用户或机器后无法解密，需要重新填写 Key；它不能防御以同一用户身份运行并调用 DPAPI 的恶意程序。
 
@@ -347,6 +348,7 @@ market-terminal/
 ├─ launcher.py              一键启动/退出管理
 ├─ run.ps1 / run.bat        Windows 启动脚本（自动建 venv、装依赖）
 ├─ requirements.txt / requirements.lock   宽松约束 / 经验证的精确依赖锁定
+├─ LICENSE                 Apache License 2.0
 ├─ README.md
 └─ DISCLAIMER.md
 ```
@@ -378,7 +380,7 @@ market-terminal/
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -q tests
-# 30 passed
+# 32 passed
 ```
 
 覆盖：
@@ -388,6 +390,7 @@ market-terminal/
 - SQLite 自选/会话读写与级联删除、AI 设置保存/打码/留空保留/清除 Key、本机端点免 Key；
 - 本地 API 随机令牌、可信 Host、同源 Origin；更换 Base URL 或连接测试草稿地址变化时不会沿用旧 Key；
 - DPAPI 密文存储与旧明文迁移、无效密文拒绝、AI 请求不跟随重定向；
+- AI 目标只允许公网/本机回环地址；私有、保留 IP 与解析到内网的域名被拒绝；
 - `normalize_chat_url` 各种 Base URL 形式；
 - 本地引擎多类意图与“不构成投资建议 / 不提供买卖指令”约束；
 - 系统提示中安全约束、来源编号与数据标记；
@@ -405,7 +408,7 @@ market-terminal/
 
 - 首个脚本会连接真实后端，等待真实数据后依次截取五个页面、并在 AI 页发送一次本地对话；截图输出到 `tools/out/`（不参与版本管理）。
 - 第二个脚本验证：全局搜索（结果与价格）、行业详情（合成口径/成分股）、标的范围资讯切换、设置连接测试、紧凑窗口布局。
-- 本项目最终验收时：总计 30 项 pytest 通过；全页面与交互脚本退出码 0；QML 日志无错误/无绑定循环；生成截图位于 `docs/screenshots/`。
+- 本项目最终验收时：总计 32 项 pytest 通过；全页面与交互脚本退出码 0；QML 日志无错误/无绑定循环；生成截图位于 `docs/screenshots/`。
 
 ---
 
@@ -420,6 +423,14 @@ market-terminal/
 5. 自定义 AI 的模型能力、响应与可用性取决于使用者选择的服务商；远程 AI 模式下，所注入的公开行情与资讯上下文会发送给该服务商。系统提示与引用机制用于约束回答格式与引用来源。
 6. Windows 下 API Key 使用当前用户 DPAPI 加密后保存在本机 `data/market_terminal.db` 的 settings 表中（未接入 Windows 凭据管理器）。密文绑定当前 Windows 用户，复制到其他用户或机器后无法解密；同一用户或其恶意程序仍可调用 DPAPI 解密，请勿在共享电脑上保存生产 Key，必要时使用「清除已保存的 Key」。远程 AI 模式下，请阅读所配置 AI 服务商的隐私政策。
 7. 仅提供单用户本机桌面体验；本地令牌、Host/Origin 校验用于降低其他本机程序与浏览器的未授权访问风险，不替代多用户登录、授权隔离、限流或密钥托管。不要把后端直接暴露到公网；如确实要绑定局域网，请同时配置 `MARKET_TERMINAL_ALLOWED_HOSTS` 和强令牌，并自行承担网络边界风险。
+
+---
+
+## 许可证
+
+本项目原创代码与文档采用 [Apache License 2.0](./LICENSE)。目前版权人姓名暂未填写。
+
+Apache-2.0 仅覆盖本项目原创内容，不覆盖第三方行情数据、新闻/公告/研报内容、商标、名称、接口、依赖库及其各自的知识产权；这些内容受各自权利人的条款约束。完整免责声明见 [DISCLAIMER.md](./DISCLAIMER.md)。
 
 ---
 

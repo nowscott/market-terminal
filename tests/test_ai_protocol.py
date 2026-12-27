@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
 import threading
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,6 +17,7 @@ from backend.services.ai import (
     save_ai_settings,
     stream_api_chat,
     test_ai_connection as ai_test_connection,
+    validate_ai_network_target,
 )
 from backend.services.chat import ChatService
 from backend.store import Store
@@ -156,6 +158,45 @@ def test_remote_plain_http_ai_endpoint_is_rejected_before_request() -> None:
             )
         )
     assert "HTTPS" in str(ei.value)
+
+
+def test_local_private_and_reserved_ai_literal_endpoints_are_rejected(tmp_path) -> None:
+    store = Store(tmp_path / "private_ai.db")
+    try:
+        for url in (
+            "https://192.168.1.10/v1",
+            "https://10.0.0.5/v1",
+            "https://172.16.0.5/v1",
+            "https://169.254.169.254/v1",
+            "https://100.64.0.1/v1",
+        ):
+            with pytest.raises(ValueError):
+                save_ai_settings(store, {"mode": "api", "base_url": url, "model": "demo-model"})
+        allowed = save_ai_settings(
+            store, {"mode": "api", "base_url": "http://127.0.0.1:11434/v1", "model": "demo-model"}
+        )
+        assert allowed["effective_mode"] == "api"
+    finally:
+        store.close()
+
+
+def test_ai_dns_resolution_must_be_public_or_loopback(monkeypatch) -> None:
+    def fake_address(ip: str):
+        def resolve(host, port, family=0, type=0, proto=0, flags=0):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+        return resolve
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_address("10.0.0.8"))
+    with pytest.raises(ValueError):
+        asyncio.run(validate_ai_network_target("https://internal.example/v1"))
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_address("127.0.0.1"))
+    with pytest.raises(ValueError):
+        asyncio.run(validate_ai_network_target("https://not-localhost.example/v1"))
+    asyncio.run(validate_ai_network_target("https://localhost/v1"))
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_address("93.184.216.34"))
+    asyncio.run(validate_ai_network_target("https://public.example/v1"))
 
 
 @contextmanager

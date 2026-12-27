@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import json
 import logging
 import re
+import socket
 import time
 from typing import Any, AsyncIterator
 from urllib.parse import urlsplit
@@ -58,6 +60,58 @@ def validate_ai_base_url(base_url: str) -> None:
         raise ValueError("接口地址不能包含用户名或密码")
     if parsed.scheme.lower() == "http" and not is_loopback_ai_endpoint(base_url):
         raise ValueError("非本机 AI 接口必须使用 HTTPS；本机 Ollama 等可使用回环 HTTP 地址")
+    try:
+        literal = ipaddress.ip_address(hostname)
+    except ValueError:
+        literal = None
+    if literal is not None and not (literal.is_loopback or literal.is_global):
+        raise ValueError("AI 接口只允许公网地址或本机回环地址，不能指向局域网、内网或保留地址")
+
+
+async def validate_ai_network_target(base_url: str) -> None:
+    """解析主机名并限制实际目标为公网 IP 或本机回环 IP，阻止指向局域网/内网。"""
+    parsed = urlsplit(str(base_url or "").strip())
+    host = (parsed.hostname or "").lower()
+    if not host:
+        raise ValueError("AI 接口缺少主机名")
+    try:
+        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    except ValueError:
+        raise ValueError("AI 接口端口无效") from None
+    local_host = host == "localhost"
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        literal = None
+    if literal is not None:
+        local_host = literal.is_loopback
+    try:
+        infos = await asyncio.to_thread(socket.getaddrinfo, host, port, 0, socket.SOCK_STREAM)
+    except OSError:
+        raise ValueError("无法解析 AI 接口主机名，请检查网络或 Base URL") from None
+    addresses: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    for info in infos:
+        address = str(info[4][0]).split("%", 1)[0]
+        try:
+            ip = ipaddress.ip_address(address)
+        except ValueError:
+            continue
+        if ip not in addresses:
+            addresses.append(ip)
+    if not addresses:
+        raise ValueError("AI 接口主机没有可用地址")
+    if local_host:
+        if not all(ip.is_loopback for ip in addresses):
+            raise ValueError("localhost 未解析为本机回环地址，已拒绝连接")
+        return
+    if any(not ip.is_global for ip in addresses):
+        raise ValueError("AI 接口必须使用公网地址或本机回环地址，不能指向局域网、内网或保留地址")
+
+
+async def _validate_ai_request_target(settings: dict[str, Any]) -> None:
+    base_url = str(settings.get("base_url") or DEFAULT_AI_SETTINGS["base_url"])
+    validate_ai_base_url(base_url)
+    await validate_ai_network_target(base_url)
 
 
 def mask_key(key: str) -> str:
@@ -268,7 +322,7 @@ def _extract_nonstream_content(obj: Any) -> str:
 async def complete_chat(settings: dict[str, Any], messages: list[dict[str, str]], *, max_tokens: int | None = None) -> str:
     url = normalize_chat_url(settings.get("base_url") or "")
     try:
-        validate_ai_base_url(str(settings.get("base_url") or DEFAULT_AI_SETTINGS["base_url"]))
+        await _validate_ai_request_target(settings)
     except ValueError as exc:
         raise AIClientError(str(exc)) from None
     timeout = httpx.Timeout(90.0, connect=12.0)
@@ -303,7 +357,7 @@ async def stream_api_chat(
 ) -> AsyncIterator[str]:
     url = normalize_chat_url(settings.get("base_url") or "")
     try:
-        validate_ai_base_url(str(settings.get("base_url") or DEFAULT_AI_SETTINGS["base_url"]))
+        await _validate_ai_request_target(settings)
     except ValueError as exc:
         raise AIClientError(str(exc)) from None
     timeout = httpx.Timeout(120.0, connect=12.0)
