@@ -19,6 +19,7 @@ from .http import get_json, get_text
 PUSH = "https://push2.eastmoney.com"
 PUSH_HIS = "https://push2his.eastmoney.com"
 SEARCH = "https://search-api-web.eastmoney.com/search/jsonp"
+# 东方财富网页端股票搜索联想接口沿用的公开前端参数，不是账号、Cookie 或付费 API Key。
 SEARCH_TOKEN = "D43BF722C8E33BDC906FB84D85E326E8"
 
 
